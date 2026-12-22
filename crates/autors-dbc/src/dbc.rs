@@ -1188,7 +1188,9 @@ impl DBCFile {
                 }
                 "BU_" => {
                     for name in trim_kws(rest).split_whitespace() {
-                        file.sources.insert(name.to_string(), SourceType::new(name));
+                        file.sources
+                            .entry(name.to_string())
+                            .or_insert_with(|| SourceType::new(name));
                     }
                     Ok(())
                 }
@@ -2569,5 +2571,29 @@ SIG_VALTYPE_ 100 Val : 2;
         let again = DBCFile::parse_str(&dbc.write_string()).unwrap();
         assert_eq!(again.sources, dbc.sources);
         assert!(again.skipped.is_empty());
+    }
+
+    /// A `BU_` after messages adds the nodes it names and keeps the ones already read, with their
+    /// messages, so a message replaced after it is still the one on its identifier.
+    #[test]
+    fn a_later_node_list_keeps_the_messages_already_read() {
+        let text = "BU_: A\nBO_ 1 Old: 8 A\nBU_: A B\nBO_ 2 Other: 8 A\nBO_ 1 New: 8 A\n";
+
+        let dbc = DBCFile::parse_str(text).expect("the file itself is well formed");
+
+        let names: Vec<_> = dbc
+            .messages()
+            .map(|message| message.name.as_str())
+            .collect();
+        assert_eq!(names, ["Other", "New"]);
+        assert!(dbc.sources.contains_key("B"));
+
+        let dbc = DBCFile::parse_str("BU_: A\nBO_ 1 Old: 8 A\nBU_: A\nBO_ 1 New: 8 A\n")
+            .expect("the file itself is well formed");
+        let names: Vec<_> = dbc
+            .messages()
+            .map(|message| message.name.as_str())
+            .collect();
+        assert_eq!(names, ["New"]);
     }
 }
