@@ -1092,7 +1092,7 @@ pub struct DBCFile {
     pub attribute_definitions: BTreeMap<String, AttribDefType>,
     pub signal_groups: IndexMap<String, SignalGroupType>,
     pub attributes: IndexMap<String, AttributeType>,
-    /// The statements `parse_str` read past, in file order. Not written.
+    /// The statements `parse_str` read past, in the order it found them. Not written.
     pub skipped: Vec<Skipped>,
 }
 
@@ -1108,7 +1108,7 @@ pub struct Skipped {
 }
 
 /// Why a statement was read past.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
     /// The statement lacks the form its keyword needs: a field is missing, a number does not
     /// parse or does not fit, a target keyword is not one the statement can name.
@@ -1116,6 +1116,19 @@ pub enum SkipReason {
     /// It names a node, message, signal, environment variable or attribute definition the file
     /// does not declare, or a signal comes before any message.
     NoSuchObject,
+    /// A later `BO_` on the same identifier replaced this message and its signals. DBC addresses
+    /// a message by its identifier, so only the last message on one is kept. Statements already
+    /// read into the replaced message go with it. Later statements on the identifier apply to the
+    /// remaining message. A `CM_`, `BA_`, `VAL_` or `SIG_VALTYPE_` on a signal it lacks is listed
+    /// as `NoSuchObject`; a `SIG_GROUP_` is kept as written.
+    Replaced {
+        /// The shared identifier.
+        id: u32,
+        /// The name of the replaced message.
+        name: String,
+        /// The name of the message that replaced it.
+        by: String,
+    },
 }
 
 impl DBCFile {
@@ -1136,6 +1149,7 @@ impl DBCFile {
         let mut file = Self::new();
         let mut current_message: Option<(String, usize)> = None;
         let mut message_locations = HashMap::new();
+        let mut message_lines = HashMap::new();
         let mut in_ns = false;
 
         for (line_no, statement) in statements {
@@ -1156,48 +1170,55 @@ impl DBCFile {
                 }
             }
             let (keyword, rest) = split_keyword(line);
-            let read: Read =
-                match keyword {
-                    "VERSION" => {
-                        file.version = trim_qs(rest.trim()).to_string();
-                        Ok(())
+            let read: Read = match keyword {
+                "VERSION" => {
+                    file.version = trim_qs(rest.trim()).to_string();
+                    Ok(())
+                }
+                "NS_" => {
+                    in_ns = true;
+                    if !trim_kws(rest).is_empty() {
+                        file.ns.push("NS_".to_string());
                     }
-                    "NS_" => {
-                        in_ns = true;
-                        if !trim_kws(rest).is_empty() {
-                            file.ns.push("NS_".to_string());
+                    Ok(())
+                }
+                "BS_" => {
+                    in_ns = false;
+                    Ok(())
+                }
+                "BU_" => {
+                    for name in trim_kws(rest).split_whitespace() {
+                        file.sources.insert(name.to_string(), SourceType::new(name));
+                    }
+                    Ok(())
+                }
+                "BO_" => {
+                    if let Some(message) = parse_message(rest) {
+                        if let Some(replaced_line) = message_lines.insert(message.id, line_no) {
+                            replace_message(
+                                &mut file,
+                                &mut message_locations,
+                                message.id,
+                                replaced_line,
+                                &message.name,
+                            );
                         }
+                        let source_name = message.source.clone();
+                        let source = file
+                            .sources
+                            .entry(source_name.clone())
+                            .or_insert_with(|| SourceType::new(&source_name));
+                        let message_index = source.messages.len();
+                        message_locations.insert(message.id, (source_name.clone(), message_index));
+                        source.messages.push(message);
+                        current_message = Some((source_name, message_index));
                         Ok(())
+                    } else {
+                        Err(SkipReason::Unreadable)
                     }
-                    "BS_" => {
-                        in_ns = false;
-                        Ok(())
-                    }
-                    "BU_" => {
-                        for name in trim_kws(rest).split_whitespace() {
-                            file.sources.insert(name.to_string(), SourceType::new(name));
-                        }
-                        Ok(())
-                    }
-                    "BO_" => {
-                        if let Some(message) = parse_message(rest) {
-                            let source_name = message.source.clone();
-                            let source = file
-                                .sources
-                                .entry(source_name.clone())
-                                .or_insert_with(|| SourceType::new(&source_name));
-                            let message_index = source.messages.len();
-                            message_locations
-                                .entry(message.id)
-                                .or_insert_with(|| (source_name.clone(), message_index));
-                            source.messages.push(message);
-                            current_message = Some((source_name, message_index));
-                            Ok(())
-                        } else {
-                            Err(SkipReason::Unreadable)
-                        }
-                    }
-                    "SG_" => match parse_signal(rest) {
+                }
+                "SG_" => {
+                    match parse_signal(rest) {
                         None => Err(SkipReason::Unreadable),
                         Some(signal) => match current_message.as_ref().and_then(
                             |(source_name, message_index)| {
@@ -1212,36 +1233,37 @@ impl DBCFile {
                             }
                             None => Err(SkipReason::NoSuchObject),
                         },
-                    },
-                    "EV_" => parse_environment(rest)
-                        .map(|environment| {
-                            file.environments
-                                .insert(environment.name.clone(), environment);
-                        })
-                        .ok_or(SkipReason::Unreadable),
-                    "VAL_TABLE_" => parse_value_table(rest)
-                        .map(|table| {
-                            file.value_tables.insert(table.name.clone(), table);
-                        })
-                        .ok_or(SkipReason::Unreadable),
-                    "BA_DEF_" | "BA_DEF_REL_" => parse_attribute_definition(rest)
-                        .map(|definition| {
-                            file.attribute_definitions
-                                .insert(definition.name.clone(), definition);
-                        })
-                        .ok_or(SkipReason::Unreadable),
-                    "BA_DEF_DEF_" | "BA_DEF_DEF_REL_" => parse_attribute_default(&mut file, rest),
-                    "BA_" => parse_attribute(&mut file, &message_locations, rest),
-                    "CM_" => parse_comment(&mut file, &message_locations, rest),
-                    "VAL_" => parse_signal_values(&mut file, &message_locations, rest),
-                    "SIG_GROUP_" => parse_signal_group(rest)
-                        .map(|group| {
-                            file.signal_groups.insert(group.name.clone(), group);
-                        })
-                        .ok_or(SkipReason::Unreadable),
-                    "SIG_VALTYPE_" => parse_signal_float_type(&mut file, &message_locations, rest),
-                    _ => Ok(()),
-                };
+                    }
+                }
+                "EV_" => parse_environment(rest)
+                    .map(|environment| {
+                        file.environments
+                            .insert(environment.name.clone(), environment);
+                    })
+                    .ok_or(SkipReason::Unreadable),
+                "VAL_TABLE_" => parse_value_table(rest)
+                    .map(|table| {
+                        file.value_tables.insert(table.name.clone(), table);
+                    })
+                    .ok_or(SkipReason::Unreadable),
+                "BA_DEF_" | "BA_DEF_REL_" => parse_attribute_definition(rest)
+                    .map(|definition| {
+                        file.attribute_definitions
+                            .insert(definition.name.clone(), definition);
+                    })
+                    .ok_or(SkipReason::Unreadable),
+                "BA_DEF_DEF_" | "BA_DEF_DEF_REL_" => parse_attribute_default(&mut file, rest),
+                "BA_" => parse_attribute(&mut file, &message_locations, rest),
+                "CM_" => parse_comment(&mut file, &message_locations, rest),
+                "VAL_" => parse_signal_values(&mut file, &message_locations, rest),
+                "SIG_GROUP_" => parse_signal_group(rest)
+                    .map(|group| {
+                        file.signal_groups.insert(group.name.clone(), group);
+                    })
+                    .ok_or(SkipReason::Unreadable),
+                "SIG_VALTYPE_" => parse_signal_float_type(&mut file, &message_locations, rest),
+                _ => Ok(()),
+            };
             if let Err(reason) = read {
                 file.skipped.push(Skipped {
                     line: line_no,
@@ -2121,6 +2143,38 @@ fn parse_signal_float_type(
     Ok(())
 }
 
+/// Removes the message on `id`, which a later `BO_` named `by` replaces, lists it as skipped
+/// at its `line` and moves the locations of the messages after it.
+fn replace_message(
+    file: &mut DBCFile,
+    message_locations: &mut HashMap<u32, (String, usize)>,
+    id: u32,
+    line: u32,
+    by: &str,
+) {
+    let Some((source_name, message_index)) = message_locations.remove(&id) else {
+        return;
+    };
+    let Some(source) = file.sources.get_mut(&source_name) else {
+        return;
+    };
+    let replaced = source.messages.remove(message_index);
+    for (other_source, other_index) in message_locations.values_mut() {
+        if *other_source == source_name && *other_index > message_index {
+            *other_index -= 1;
+        }
+    }
+    file.skipped.push(Skipped {
+        line,
+        keyword: "BO_".to_string(),
+        reason: SkipReason::Replaced {
+            id: replaced.id,
+            name: replaced.name,
+            by: by.to_string(),
+        },
+    });
+}
+
 fn find_message_mut<'a>(
     file: &'a mut DBCFile,
     message_locations: &HashMap<u32, (String, usize)>,
@@ -2179,7 +2233,7 @@ mod tests {
         let skipped: Vec<_> = dbc
             .skipped
             .iter()
-            .map(|skip| (skip.line, skip.keyword.as_str(), skip.reason))
+            .map(|skip| (skip.line, skip.keyword.as_str(), skip.reason.clone()))
             .collect();
         assert_eq!(
             skipped,
@@ -2451,5 +2505,69 @@ SIG_VALTYPE_ 100 Val : 2;
         let issues = file.plausibility_check();
         assert_eq!(issues.len(), 2);
         assert_eq!(issues[0].message, "Minimum is greater than maximum");
+    }
+
+    /// DBC addresses a message by its identifier, so a file keeps one message per identifier:
+    /// the last `BO_` replaces an earlier one and its signals, every statement on the identifier
+    /// applies to the message that remains, and the replaced message is listed.
+    #[test]
+    fn a_second_message_on_an_identifier_replaces_the_first() {
+        let text = "VERSION \"\"\n\nBU_: A B\n\nBO_ 2047 Classic: 8 A\n SG_ ClassicSig : 0|8@1+ (1,0) [0|255] \"\" B\nBO_ 2047 Fd: 64 A\n SG_ FdSig : 8|8@1+ (1,0) [0|255] \"\" B\n\nCM_ SG_ 2047 FdSig \"the FD signal\";\nCM_ SG_ 2047 ClassicSig \"lost\";\nBA_ \"GenMsgCycleTime\" BO_ 2047 100;\nBA_ \"VFrameFormat\" BO_ 2047 0;\nBA_ \"GenMsgCycleTime\" BO_ 2047 20;\nBA_ \"VFrameFormat\" BO_ 2047 14;\nVAL_ 2047 FdSig 1 \"On\" 0 \"Off\" ;\n";
+
+        let dbc = DBCFile::parse_str(text).expect("the file itself is well formed");
+
+        assert_eq!(dbc.count_messages(), 1);
+        let message = dbc.get_message(2047).expect("the last message remains");
+        assert_eq!((message.name.as_str(), message.dlc), ("Fd", 64));
+        assert_eq!(message.attributes["VFrameFormat"].value, "14");
+        assert_eq!(message.attributes["GenMsgCycleTime"].value, "20");
+        let signal = message.get_signal("FdSig").expect("its own signal");
+        assert_eq!(signal.comment, "the FD signal");
+        assert_eq!(signal.enums.as_ref().expect("its value table")[&1], "On");
+        assert_eq!(message.signals.len(), 1);
+        assert_eq!(
+            dbc.skipped,
+            [
+                Skipped {
+                    line: 5,
+                    keyword: "BO_".to_string(),
+                    reason: SkipReason::Replaced {
+                        id: 2047,
+                        name: "Classic".to_string(),
+                        by: "Fd".to_string(),
+                    },
+                },
+                Skipped {
+                    line: 11,
+                    keyword: "CM_".to_string(),
+                    reason: SkipReason::NoSuchObject,
+                },
+            ]
+        );
+    }
+
+    /// A replacing message may have another transmitter; the messages after the replaced one
+    /// keep their statements, and the file writes back as the one message that remains.
+    #[test]
+    fn a_message_replaced_from_another_node_leaves_the_rest_in_place() {
+        let text = "VERSION \"\"\n\nBU_: A B\n\nBO_ 1 Old: 8 A\n SG_ OldSig : 0|8@1+ (1,0) [0|255] \"\" B\nBO_ 2 Other: 8 A\n SG_ OtherSig : 0|8@1+ (1,0) [0|255] \"\" B\nBO_ 1 New: 8 B\n SG_ NewSig : 0|8@1+ (1,0) [0|255] \"\" A\n\nCM_ SG_ 2 OtherSig \"other\";\nCM_ SG_ 1 NewSig \"new\";\n";
+
+        let dbc = DBCFile::parse_str(text).expect("the file itself is well formed");
+
+        let names = |node: &str| -> Vec<String> {
+            dbc.sources[node]
+                .messages
+                .iter()
+                .map(|message| message.name.clone())
+                .collect()
+        };
+        assert_eq!(names("A"), ["Other"]);
+        assert_eq!(names("B"), ["New"]);
+        assert_eq!(dbc.get_message(2).unwrap().signals[0].comment, "other");
+        assert_eq!(dbc.get_message(1).unwrap().signals[0].comment, "new");
+
+        let again = DBCFile::parse_str(&dbc.write_string()).unwrap();
+        assert_eq!(again.sources, dbc.sources);
+        assert!(again.skipped.is_empty());
     }
 }
